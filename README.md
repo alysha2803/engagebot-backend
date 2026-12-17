@@ -18,7 +18,7 @@ The web app's address must be listed in `ALLOWED_ORIGINS`.
 | `npm start` | Starts the API |
 | `npm test` | Runs the API tests on a throwaway in-memory database. Never touches Atlas. |
 | `npm run create-admin` | Creates the first admin from `.env` |
-| `npm run create-emotion-indexes` | Creates the unique `segment_id` indexes in the research database |
+| `npm run create-emotion-indexes` | Creates the unique `segment_id` indexes in the research database, and in Zhang's copy when set |
 
 **If the server hangs on start or can't reach the database:** the network may be blocking the DNS server. Set `DNS_SERVERS` in `.env` (see `.env.example`), or try another network.
 
@@ -27,7 +27,14 @@ The web app's address must be listed in `ALLOWED_ORIGINS`.
 | Connection | Database | Holds |
 |---|---|---|
 | `MONGO_URI` | App database | Teachers, students, classes, schedules, droids, session reports, audit log |
-| `EMOTION_MONGO_URI` | `EngageBot_Emotion` on Zhang's cluster | Droid research data, in the same format as Zhang's `Emotion_Data` |
+| `OWN_EMOTION_MONGO_URI` | `EngageBot_Emotion` on EngageBot's own research cluster | Droid research data, in the same format as Zhang's `Emotion_Data`. The main copy |
+| `EMOTION_MONGO_URI` | `EngageBot_Emotion` on Zhang's cluster | A copy of the same research data for Zhang |
+
+**Research data is kept in two places.** Uploads, reports and teacher corrections use EngageBot's own cluster. Each upload and correction is also queued (`mirror_queue`, on EngageBot's cluster only) and copied to Zhang's cluster in the background, with the same ids. If Zhang's cluster is down or full, the droid's upload still succeeds and the copy is retried every few minutes, backing off to once an hour, until it gets through. `GET /api/emotion/storage` shows both databases' size and how many copies are still waiting.
+
+If only `EMOTION_MONGO_URI` is set, Zhang's cluster is the only copy (the original setup). If only `OWN_EMOTION_MONGO_URI` is set, nothing is copied to Zhang.
+
+Use a separate free Atlas cluster for `OWN_EMOTION_MONGO_URI`, not the app cluster: research data is about 115 MB per class hour, and the free tier holds 512 MB.
 
 The research database holds no names or IC numbers. A student appears only as an anonymous `person_id`, and the link to the real student exists only in the app database (`Student.personId`). No images, video or audio are stored anywhere.
 
@@ -83,5 +90,5 @@ Sending the same `segment_id` again returns `409`, so a droid can safely retry a
 - `DELETE /api/students/:id`, `DELETE /api/droids/:id`: admin only
 - `GET /api/emotion/sessions/:sessionId`: a session's segments, predictions and noise
 - `PATCH /api/emotion/predictions/:segmentId/label`: teacher corrects a prediction
-- `GET /api/emotion/storage`: research database size against the free-tier limit (admin)
+- `GET /api/emotion/storage`: research database size against the free-tier limit, plus Zhang's copy and copies still waiting (admin)
 - `GET /api/audit-logs`: audit trail (admin)

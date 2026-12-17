@@ -45,7 +45,7 @@ router.post('/', verifyToken, adminOnly, async (req, res) => {
     const { serialNumber, assignedRoom, firmware, telemetryNotes } = req.body;
     if (!serialNumber) return res.status(400).json({ message: 'serialNumber is required' });
     const droidId = await nextDroidId();
-    await Droid.create({ droidId, serialNumber, firmware, telemetryNotes, battery: 0, lastPing: 'Waiting for first ping…', status: 'inactive' });
+    await Droid.create({ droidId, serialNumber, firmware, telemetryNotes, lastPing: 'Waiting for first ping…', status: 'inactive' });
     await assignDroidToClass(droidId, assignedRoom);
     res.status(201).json((await Droid.findOne({ droidId })).toPublic());
   } catch (err) {
@@ -53,12 +53,22 @@ router.post('/', verifyToken, adminOnly, async (req, res) => {
   }
 });
 
+const HEALTH_FIELDS = ['cpuTempC', 'wifiSignalDbm', 'uptimeSec', 'underVoltage', 'cameraOk', 'micOk', 'inLesson', 'ipAddress'];
+
 // POST /api/droids/:droidId/heartbeat — the droid reports in using its own ID, e.g. DRD-001
+// Body (all optional): { battery: 0-100 or null, firmware, health: { cpuTempC, wifiSignalDbm, ... } }
+// Each heartbeat replaces the previous health report. The admin's notes are never changed.
 router.post('/:droidId/heartbeat', verifyDroid, async (req, res) => {
   try {
     const patch = { status: 'active' };
-    for (const key of ['battery', 'firmware', 'status', 'telemetryNotes']) {
+    for (const key of ['battery', 'firmware']) {
       if (req.body[key] !== undefined) patch[key] = req.body[key];
+    }
+    if (req.body.health && typeof req.body.health === 'object') {
+      patch.health = {};
+      for (const key of HEALTH_FIELDS) {
+        if (req.body.health[key] !== undefined) patch.health[key] = req.body.health[key];
+      }
     }
     const now = new Date();
     const droid = await Droid.findOneAndUpdate(
