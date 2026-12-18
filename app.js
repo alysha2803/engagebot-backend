@@ -48,6 +48,7 @@ app.get('/api/health', (_, res) => res.json({
   status: 'ok',
   appDb: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
   emotionDb: emotionConn.isReady() ? 'connected' : 'disconnected',
+  emotionCopyDb: !emotionConn.mirror ? 'not configured' : emotionConn.mirror.isReady() ? 'connected' : 'disconnected',
 }));
 
 app.use((req, res) => res.status(404).json({ message: 'Route not found' }));

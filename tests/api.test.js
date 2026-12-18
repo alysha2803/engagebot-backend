@@ -2,7 +2,7 @@
 const { test, before, after, describe } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('crypto');
-const { MongoMemoryReplSet } = require('mongodb-memory-server');
+const { MongoMemoryReplSet, MongoMemoryServer } = require('mongodb-memory-server');
 const request = require('supertest');
 const mongoose = require('mongoose');
 
@@ -11,7 +11,7 @@ const droid = r => r.set('X-Droid-Key', DROID_KEY);
 const uuid = () => crypto.randomUUID();
 const as = (r, token) => r.set('Authorization', `Bearer ${token}`);
 
-let replSet, app, models, emotionConn;
+let replSet, zhangServer, zhangDb, app, models, emotionConn, emotionMirror;
 let adminToken, teacherA, teacherB, tokenA, tokenB, studentA, studentB, reportA, reportB;
 
 async function login(path, email, password) {
@@ -22,17 +22,22 @@ async function login(path, email, password) {
 
 before(async () => {
   replSet = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
+  zhangServer = await MongoMemoryServer.create(); // stands in for Zhang's cluster
   Object.assign(process.env, {
     JWT_SECRET: 'test-secret',
     DROID_API_KEY: DROID_KEY,
     DNS_SERVERS: 'system',
-    EMOTION_MONGO_URI: replSet.getUri(),
+    OWN_EMOTION_MONGO_URI: replSet.getUri(),
+    EMOTION_MONGO_URI: zhangServer.getUri(),
     EMOTION_DB_NAME: 'emotion_test',
   });
   app = require('../app');
   emotionConn = require('../db/emotion');
+  emotionMirror = require('../services/emotionMirror');
   await mongoose.connect(replSet.getUri(), { dbName: 'app_test' });
   await emotionConn.asPromise();
+  await emotionConn.mirror.asPromise();
+  zhangDb = emotionConn.mirror.db;
 
   models = {
     Admin: require('../models/Admin'),
@@ -45,8 +50,9 @@ before(async () => {
     Droid: require('../models/Droid'),
     AuditLog: require('../models/AuditLog'),
     emotion: require('../models/emotion'),
+    MirrorJob: require('../models/emotion/MirrorJob'),
   };
-  await Promise.all(Object.values(models.emotion).map(m => m.createIndexes()));
+  await Promise.all([...Object.values(models.emotion), models.MirrorJob].map(m => m.createIndexes()));
   await Promise.all(['Teacher', 'Student', 'Droid'].map(n => models[n].init()));
 
   await models.Admin.create({ email: 'admin@test.my', password: 'admin-pass-1', role: 'super_admin' });
@@ -65,8 +71,11 @@ before(async () => {
 
 after(async () => {
   await mongoose.disconnect();
+  await emotionMirror.processQueue(); // let background copies finish before closing
   await emotionConn.close();
+  await emotionConn.mirror.close();
   await replSet.stop();
+  await zhangServer.stop();
 });
 
 describe('step 1: permissions', () => {
@@ -252,10 +261,24 @@ describe('step 3-4: droid flow', () => {
     const created = await as(request(app).post('/api/droids'), adminToken).send({ serialNumber: 'SN1' });
     const { droidId, id } = created.body;
 
-    const beat = await droid(request(app).post(`/api/droids/${droidId}/heartbeat`)).send({ battery: 80, secret: 'ignored' });
-    assert.equal(beat.status, 200);
+    assert.equal(created.body.battery, null, 'no battery reading until the droid reports one');
+    await as(request(app).patch(`/api/droids/${id}`), adminToken).send({ telemetryNotes: 'Room 3 shelf' });
+
+    const beat = await droid(request(app).post(`/api/droids/${droidId}/heartbeat`)).send({
+      battery: 80, secret: 'ignored', telemetryNotes: 'overwritten?',
+      health: { cpuTempC: 52.1, wifiSignalDbm: -58, underVoltage: false, cameraOk: true, micOk: true, inLesson: true, extra: 'ignored' },
+    });
+    assert.equal(beat.status, 200, beat.text);
     assert.equal(beat.body.battery, 80);
     assert.equal(beat.body.status, 'active');
+    assert.equal(beat.body.telemetryNotes, 'Room 3 shelf', 'heartbeats never change the admin\'s notes');
+    assert.equal(beat.body.health.cpuTempC, 52.1);
+    assert.equal(beat.body.health.inLesson, true);
+    assert.equal(beat.body.health.extra, undefined);
+    assert.equal(beat.body.secret, undefined);
+
+    const bad = await droid(request(app).post(`/api/droids/${droidId}/heartbeat`)).send({ battery: 150 });
+    assert.equal(bad.status, 400);
 
     await models.Droid.updateOne({ _id: id }, { lastPingAt: new Date(Date.now() - 10 * 60 * 1000) });
     const list = await as(request(app).get('/api/droids'), adminToken);
@@ -339,6 +362,94 @@ describe('step 3-4: droid flow', () => {
     assert.equal((await as(request(app).post(`/api/emotion/sessions/${reportA.id}/summarize`), tokenB).send({})).status, 403);
     assert.equal((await as(request(app).get('/api/emotion/storage'), tokenA)).status, 403);
     assert.equal((await as(request(app).get('/api/emotion/storage'), adminToken)).status, 200);
+  });
+});
+
+describe('research data is kept on EngageBot\'s cluster and copied to Zhang\'s', () => {
+  const person = uuid();
+  const upload = (id, extra = {}) => droid(request(app).post('/api/emotion/segments')).send({
+    segment: {
+      segment_id: id, session_id: reportA.id, person_id: person, scene_type: 'classroom',
+      session_start_time: new Date(), start_offset_sec: 0, end_offset_sec: 30,
+    },
+    prediction: { model_version: 'v0', predicted_label: 'focused', probabilities: { focused: 0.9 }, confidence: 0.9 },
+    ...extra,
+  });
+  const inZhang = (collection, segmentId) => zhangDb.collection(collection).findOne({ segment_id: segmentId });
+  const jobs = segmentId => models.MirrorJob.find({ segment_id: segmentId }).lean();
+
+  test('an upload is saved on EngageBot\'s cluster and copied to Zhang\'s with the same ids', async () => {
+    const res = await upload('seg_copy', { voice: { energy_mean: 0.03 } });
+    assert.equal(res.status, 201, res.text);
+    await emotionMirror.processQueue();
+
+    for (const [Model, collection] of [
+      [models.emotion.Segment, 'segments'],
+      [models.emotion.EmotionPrediction, 'emotion_predictions'],
+      [models.emotion.VoiceFeature, 'voice_features'],
+    ]) {
+      const own = await Model.findOne({ segment_id: 'seg_copy' }).lean();
+      const copy = await inZhang(collection, 'seg_copy');
+      assert.ok(copy, `${collection} was not copied`);
+      assert.equal(String(copy._id), String(own._id));
+    }
+    assert.equal((await jobs('seg_copy')).length, 0);
+    assert.equal(await zhangDb.collection('mirror_queue').countDocuments(), 0, 'the queue itself is never copied');
+  });
+
+  test('when Zhang\'s cluster fails, the upload still succeeds and the copy is retried later', async () => {
+    const realDb = emotionConn.mirror.db;
+    emotionConn.mirror.db = { collection: () => ({ insertMany: async () => { throw new Error('cluster unreachable'); } }) };
+    try {
+      assert.equal((await upload('seg_retry')).status, 201);
+      await emotionMirror.processQueue();
+    } finally {
+      emotionConn.mirror.db = realDb;
+    }
+    const [failed] = await jobs('seg_retry');
+    assert.equal(failed.attempts, 1);
+    assert.match(failed.lastError, /cluster unreachable/);
+    assert.ok(failed.nextAttemptAt > new Date(), 'the retry waits before trying again');
+    assert.equal(await inZhang('segments', 'seg_retry'), null);
+
+    const storage = await as(request(app).get('/api/emotion/storage'), adminToken);
+    assert.equal(storage.status, 200);
+    assert.equal(storage.body.zhangCopy.pendingJobs, 1);
+    assert.equal(storage.body.zhangCopy.failingJobs, 1);
+
+    await models.MirrorJob.updateOne({ _id: failed._id }, { nextAttemptAt: new Date() }); // time passes
+    await emotionMirror.processQueue();
+    assert.ok(await inZhang('segments', 'seg_retry'));
+    assert.ok(await inZhang('emotion_predictions', 'seg_retry'));
+    assert.equal((await jobs('seg_retry')).length, 0);
+  });
+
+  test('a copy that partly succeeded before failing finishes without duplicates', async () => {
+    assert.equal((await upload('seg_partial')).status, 201);
+    // Simulate an earlier attempt that copied only the segment.
+    const seg = await models.emotion.Segment.findOne({ segment_id: 'seg_partial' }).lean();
+    await zhangDb.collection('segments').insertOne(seg);
+    await emotionMirror.processQueue();
+    assert.equal(await zhangDb.collection('segments').countDocuments({ segment_id: 'seg_partial' }), 1);
+    assert.ok(await inZhang('emotion_predictions', 'seg_partial'));
+    assert.equal((await jobs('seg_partial')).length, 0);
+  });
+
+  test('a resent segment gets 409 and queues nothing new', async () => {
+    assert.equal((await upload('seg_copy')).status, 409);
+    assert.equal((await jobs('seg_copy')).length, 0);
+  });
+
+  test('teacher corrections are copied to Zhang\'s cluster too', async () => {
+    const res = await as(request(app).patch('/api/emotion/predictions/seg_copy/label'), tokenA).send({ label: 'anxious' });
+    assert.equal(res.status, 200);
+    await emotionMirror.processQueue();
+    assert.equal((await inZhang('emotion_predictions', 'seg_copy')).teacher_label, 'anxious');
+
+    await as(request(app).patch('/api/emotion/predictions/seg_copy/label'), tokenA).send({ label: null });
+    await emotionMirror.processQueue();
+    assert.equal((await inZhang('emotion_predictions', 'seg_copy')).teacher_label, null);
+    assert.equal((await jobs('seg_copy')).length, 0);
   });
 });
 
@@ -451,7 +562,7 @@ describe('step 5: new features', () => {
     assert.equal(moved.status, 200, moved.text);
     assert.equal(moved.body.assignedRoom, 'Sync 2');
     assert.equal(moved.body.serialNumber, 'SN-SYNC-2');
-    assert.equal(moved.body.battery, 0); // battery only comes from the droid's heartbeat
+    assert.equal(moved.body.battery, null); // battery only comes from the droid's heartbeat
     assert.equal((await models.ClassGroup.findOne({ name: 'Sync 1' })).droidId, undefined);
     assert.equal((await models.ClassGroup.findOne({ name: 'Sync 2' })).droidId, created.body.droidId);
 
@@ -484,7 +595,7 @@ describe('step 5: new features', () => {
     assert.equal((await request(app).get('/api/nothing')).status, 404);
     assert.equal((await request(app).get('/api/health').set('Origin', 'https://evil.example')).status, 403);
     const health = await request(app).get('/api/health');
-    assert.deepEqual(health.body, { status: 'ok', appDb: 'connected', emotionDb: 'connected' });
+    assert.deepEqual(health.body, { status: 'ok', appDb: 'connected', emotionDb: 'connected', emotionCopyDb: 'connected' });
   });
 
   test('repeated failed logins are blocked (keep last: uses up the limit)', async () => {

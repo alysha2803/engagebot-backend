@@ -9,6 +9,7 @@ const {
 const { verifyDroid } = require('../middleware/droidAuth');
 const { verifyToken, verifyDroidOrToken, adminOnly, isTeacher, canAccessClass } = require('../middleware/auth');
 const { summarizeSession } = require('../services/sessionSummary');
+const mirror = require('../services/emotionMirror');
 const sendError = require('../utils/sendError');
 
 // Optional per-segment feature blocks and the collection each one is written to
@@ -43,6 +44,8 @@ async function canAccessSession(req, sessionId) {
 // Body: { segment: {...}, modalities?, voice?, openface?, pose?, transcript?, landmarks?, prediction? }
 // EngageBot droids never send transcript (the mic only measures noise level).
 // All documents for one segment are written in a single transaction: all or nothing.
+// When EngageBot has its own research cluster, the segment is also queued in the same transaction
+// and copied to Zhang's cluster in the background (services/emotionMirror.js).
 router.post('/segments', verifyDroid, async (req, res) => {
   if (!emotionConn.isReady()) {
     return res.status(503).json({ message: 'Research database unavailable' });
@@ -92,12 +95,14 @@ router.post('/segments', verifyDroid, async (req, res) => {
           await FEATURE_MODELS[key].create([{ ...block, segment_id: segment.segment_id }], { session: dbSession });
           written.push(key);
         }
+        await mirror.queueSegment(segment.segment_id, dbSession);
       });
     } finally {
       await dbSession.endSession();
     }
 
     res.status(201).json({ segment_id: segment.segment_id, written });
+    mirror.kick();
   } catch (err) {
     if (err.code === 11000) {
       return res.status(409).json({ message: `Segment ${segment.segment_id} already exists` });
@@ -177,27 +182,43 @@ router.patch('/predictions/:segmentId/label', verifyToken, requireEmotionDb, asy
       { new: true },
     ).lean();
     if (!prediction) return res.status(404).json({ message: 'Prediction not found' });
+    await mirror.queueLabel(req.params.segmentId);
     res.json({ ...prediction, _id: undefined });
+    mirror.kick();
   } catch (err) {
     sendError(res, err);
   }
 });
 
+async function storageOf(conn, cluster) {
+  const stats = await conn.db.stats();
+  const usedBytes = stats.dataSize + stats.indexSize;
+  return {
+    cluster,
+    database: conn.name,
+    dataSizeBytes: stats.dataSize,
+    indexSizeBytes: stats.indexSize,
+    usedBytes,
+    freeTierLimitBytes: FREE_TIER_BYTES,
+    percentOfFreeTier: Math.round((usedBytes / FREE_TIER_BYTES) * 1000) / 10,
+  };
+}
+
 // GET /api/emotion/storage
-// Size of the EngageBot research database against the Atlas free tier (512 MB).
-// The limit is shared with everything else on Zhang's cluster, so treat this as a lower bound.
+// Size of the EngageBot research database against the Atlas free tier (512 MB), plus the copy on
+// Zhang's cluster and how much is still waiting to be copied there, when that copy is set up.
+// The limit is shared with everything else on the same cluster, so treat these as lower bounds.
 router.get('/storage', verifyToken, adminOnly, requireEmotionDb, async (req, res) => {
   try {
-    const stats = await emotionConn.db.stats();
-    const usedBytes = stats.dataSize + stats.indexSize;
-    res.json({
-      database: emotionConn.name,
-      dataSizeBytes: stats.dataSize,
-      indexSizeBytes: stats.indexSize,
-      usedBytes,
-      freeTierLimitBytes: FREE_TIER_BYTES,
-      percentOfFreeTier: Math.round((usedBytes / FREE_TIER_BYTES) * 1000) / 10,
-    });
+    const main = await storageOf(emotionConn, emotionConn.label);
+    const copy = mirror.isEnabled()
+      ? {
+          ...(mirror.isConnected() ? await storageOf(emotionConn.mirror, "Zhang's cluster") : { cluster: "Zhang's cluster", connected: false }),
+          ...(await mirror.status()),
+        }
+      : null;
+    // The main copy's figures stay at the top level, as before.
+    res.json({ ...main, zhangCopy: copy });
   } catch (err) {
     sendError(res, err);
   }
